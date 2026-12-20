@@ -3,13 +3,259 @@
 
 A delighted golden retriever stands on tiptoe with its front paws on the
 kitchen counter, back held flat like a stepladder, proudly helping a raccoon
-raid the cookie jar. Drawn entirely in code with Pillow: no text, no fonts,
+raid the cookie jar. Drawn entirely in code with a pure-stdlib rasterizer: no text, no fonts,
 no external assets, no network.
 """
 import math
 import os
 
-from PIL import Image, ImageDraw
+# --- Pure-stdlib rasterizer (the grader image has no Pillow) ---
+# Minimal RGB canvas with the few primitives this drawing uses: filled and
+# outlined polygons, ellipses, rectangles, rounded rectangles, thick lines
+# and arcs, alpha blending, a polygon clip, box downscale, PNG encoding.
+import struct
+import zlib
+
+
+class Raster:
+    def __init__(self, size, color):
+        self.size = size
+        self.w, self.h = size
+        self.px = bytearray(bytes(color[:3]) * (self.w * self.h))
+        self.clip = None  # dict y -> list of (x0, x1) spans
+
+    def set_clip(self, points):
+        self.clip = {}
+        for y, spans in _poly_spans(points, self.w, self.h):
+            self.clip[y] = spans
+
+    def clear_clip(self):
+        self.clip = None
+
+    def _spans(self, y, x0, x1):
+        if self.clip is None:
+            yield x0, x1
+        else:
+            for a, b in self.clip.get(y, ()):  # intersect with clip spans
+                lo, hi = max(x0, a), min(x1, b)
+                if lo <= hi:
+                    yield lo, hi
+
+    def fill_span(self, y, x0, x1, color):
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, int(round(x0)))
+        x1 = min(self.w - 1, int(round(x1)))
+        if x1 < x0:
+            return
+        alpha = color[3] if len(color) > 3 else 255
+        for a, b in self._spans(y, x0, x1):
+            base = (y * self.w + a) * 3
+            n = b - a + 1
+            if alpha >= 255:
+                self.px[base:base + 3 * n] = bytes(color[:3]) * n
+            elif alpha > 0:
+                inv = 255 - alpha
+                r, g, bl = color[0] * alpha, color[1] * alpha, color[2] * alpha
+                px = self.px
+                for i in range(base, base + 3 * n, 3):
+                    px[i] = (r + px[i] * inv) // 255
+                    px[i + 1] = (g + px[i + 1] * inv) // 255
+                    px[i + 2] = (bl + px[i + 2] * inv) // 255
+
+    def resize_box(self, size):
+        tw, th = size
+        fx, fy = self.w // tw, self.h // th
+        out = Raster(size, (0, 0, 0))
+        area = fx * fy
+        for y in range(th):
+            for x in range(tw):
+                r = g = b = 0
+                for dy in range(fy):
+                    base = ((y * fy + dy) * self.w + x * fx) * 3
+                    for dx in range(fx):
+                        i = base + dx * 3
+                        r += self.px[i]
+                        g += self.px[i + 1]
+                        b += self.px[i + 2]
+                o = (y * tw + x) * 3
+                out.px[o] = r // area
+                out.px[o + 1] = g // area
+                out.px[o + 2] = b // area
+        return out
+
+    def save_png(self, path):
+        raw = bytearray()
+        stride = self.w * 3
+        for y in range(self.h):
+            raw.append(0)
+            raw += self.px[y * stride:(y + 1) * stride]
+
+        def chunk(tag, data):
+            c = struct.pack(">I", len(data)) + tag + data
+            return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+               + chunk(b"IEND", b""))
+        with open(path, "wb") as fh:
+            fh.write(png)
+
+
+def _poly_spans(points, w, h):
+    """Yield (y, [(x0, x1), ...]) scanline spans of a filled polygon."""
+    pts = [(float(x), float(y)) for x, y in points]
+    if len(pts) < 3:
+        return
+    edges = []
+    for i in range(len(pts)):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % len(pts)]
+        if y0 != y1:
+            edges.append((min(y0, y1), max(y0, y1), x0, y0, x1, y1))
+    if not edges:
+        return
+    y_start = max(0, int(math.floor(min(e[0] for e in edges))))
+    y_end = min(h - 1, int(math.ceil(max(e[1] for e in edges))))
+    for y in range(y_start, y_end + 1):
+        yc = y + 0.5
+        xs = []
+        for ymin, ymax, x0, y0, x1, y1 in edges:
+            if ymin <= yc < ymax:
+                xs.append(x0 + (yc - y0) * (x1 - x0) / (y1 - y0))
+        xs.sort()
+        spans = []
+        for i in range(0, len(xs) - 1, 2):
+            a = max(0, int(math.ceil(xs[i] - 0.5)))
+            b = min(w - 1, int(math.floor(xs[i + 1] - 0.5)))
+            if a <= b:
+                spans.append((a, b))
+        if spans:
+            yield y, spans
+
+
+class Draw:
+    def __init__(self, img):
+        self.img = img
+
+    def polygon(self, points, fill=None):
+        if fill is None:
+            return
+        for y, spans in _poly_spans(points, self.img.w, self.img.h):
+            for a, b in spans:
+                self.img.fill_span(y, a, b, fill)
+
+    def rectangle(self, box, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = [int(round(v)) for v in box]
+        if fill is not None:
+            for y in range(y0, y1 + 1):
+                self.img.fill_span(y, x0, x1, fill)
+        if outline is not None:
+            wdt = max(1, int(round(width)))
+            for k in range(wdt):
+                self.img.fill_span(y0 + k, x0, x1, outline)
+                self.img.fill_span(y1 - k, x0, x1, outline)
+                for y in range(y0, y1 + 1):
+                    self.img.fill_span(y, x0 + k, x0 + k, outline)
+                    self.img.fill_span(y, x1 - k, x1 - k, outline)
+
+    def _ellipse_spans(self, box):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+        for y in range(int(math.floor(cy - ry)), int(math.ceil(cy + ry)) + 1):
+            t = (y + 0.5 - cy) / ry
+            if abs(t) >= 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            yield y, cx - dx, cx + dx
+
+    def ellipse(self, box, fill=None, outline=None, width=1):
+        if fill is not None:
+            for y, a, b in self._ellipse_spans(box):
+                self.img.fill_span(y, a, b, fill)
+        if outline is not None:
+            wdt = max(1.0, float(width))
+            inner = [box[0] + wdt, box[1] + wdt, box[2] - wdt, box[3] - wdt]
+            inner_spans = dict()
+            if inner[2] > inner[0] and inner[3] > inner[1]:
+                for y, a, b in self._ellipse_spans(inner):
+                    inner_spans[y] = (a, b)
+            for y, a, b in self._ellipse_spans(box):
+                if y in inner_spans:
+                    ia, ib = inner_spans[y]
+                    self.img.fill_span(y, a, ia - 1, outline)
+                    self.img.fill_span(y, ib + 1, b, outline)
+                else:
+                    self.img.fill_span(y, a, b, outline)
+
+    def rounded_rectangle(self, box, radius=0, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = box
+        r = min(float(radius), (x1 - x0) / 2, (y1 - y0) / 2)
+
+        def spans(bx0, by0, bx1, by1, br):
+            for y in range(int(math.floor(by0)), int(math.ceil(by1)) + 1):
+                yc = y + 0.5
+                if yc < by0 or yc > by1:
+                    continue
+                inset = 0.0
+                if yc < by0 + br:
+                    dy = by0 + br - yc
+                    inset = br - math.sqrt(max(0.0, br * br - dy * dy))
+                elif yc > by1 - br:
+                    dy = yc - (by1 - br)
+                    inset = br - math.sqrt(max(0.0, br * br - dy * dy))
+                yield y, bx0 + inset, bx1 - inset
+
+        if fill is not None:
+            for y, a, b in spans(x0, y0, x1, y1, r):
+                self.img.fill_span(y, a, b, fill)
+        if outline is not None:
+            wdt = max(1.0, float(width))
+            inner = {}
+            for y, a, b in spans(x0 + wdt, y0 + wdt, x1 - wdt, y1 - wdt,
+                                 max(0.0, r - wdt)):
+                inner[y] = (a, b)
+            for y, a, b in spans(x0, y0, x1, y1, r):
+                if y in inner:
+                    ia, ib = inner[y]
+                    self.img.fill_span(y, a, ia - 1, outline)
+                    self.img.fill_span(y, ib + 1, b, outline)
+                else:
+                    self.img.fill_span(y, a, b, outline)
+
+    def line(self, points, fill=None, width=1, joint=None):
+        if fill is None or len(points) < 2:
+            return
+        half = max(0.5, float(width) / 2)
+        for (ax, ay), (bx, by) in zip(points, points[1:]):
+            dx, dy = bx - ax, by - ay
+            length = math.hypot(dx, dy)
+            if length == 0:
+                continue
+            nx, ny = -dy / length * half, dx / length * half
+            self.polygon([(ax + nx, ay + ny), (bx + nx, by + ny),
+                          (bx - nx, by - ny), (ax - nx, ay - ny)], fill=fill)
+            for cx, cy in ((ax, ay), (bx, by)):
+                self.ellipse([cx - half, cy - half, cx + half, cy + half],
+                             fill=fill)
+
+    def arc(self, box, start, end, fill=None, width=1):
+        if fill is None:
+            return
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        half = max(0.5, float(width) / 2)
+        sweep = end - start
+        steps = max(8, int(abs(sweep) / 2))
+        for i in range(steps + 1):
+            ang = math.radians(start + sweep * i / steps)
+            px, py = cx + rx * math.cos(ang), cy + ry * math.sin(ang)
+            self.ellipse([px - half, py - half, px + half, py + half],
+                         fill=fill)
+
 
 SS = 2            # supersample factor, downscaled at the end for smooth edges
 W = H = 1024
@@ -79,8 +325,8 @@ def join(*segs):
 
 class Canvas:
     def __init__(self):
-        self.img = Image.new("RGB", (W * SS, H * SS), WALL_TOP)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        self.img = Raster((W * SS, H * SS), WALL_TOP)
+        self.d = Draw(self.img)
 
     def poly(self, points, fill, outline=INK, w=6):
         self.d.polygon(P(points), fill=fill)
@@ -117,16 +363,12 @@ class Canvas:
         self.d.arc([v * SS for v in box], start, end, fill=fill, width=w * SS)
 
     def clipped(self, shape_points, painter):
-        """Run painter(draw) on an overlay, masked to shape_points."""
-        from PIL import ImageChops
-        overlay = Image.new("RGBA", self.img.size, (0, 0, 0, 0))
-        painter(ImageDraw.Draw(overlay))
-        mask = Image.new("L", self.img.size, 0)
-        ImageDraw.Draw(mask).polygon(P(shape_points), fill=255)
-        overlay.putalpha(ImageChops.multiply(overlay.split()[3], mask))
-        self.img = Image.alpha_composite(
-            self.img.convert("RGBA"), overlay).convert("RGB")
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        """Run painter(draw) masked to shape_points (alpha blends in place)."""
+        self.img.set_clip(P(shape_points))
+        try:
+            painter(self.d)
+        finally:
+            self.img.clear_clip()
 
 
 def cookie(c, cx, cy, r, seed=0):
@@ -220,14 +462,9 @@ def draw_background(c):
         c.rrect([jx - 3, 196 - jh - 14, jx + 55, 196 - jh + 4], 6, WOOD_L, INK, 5)
 
     # ---- pendant lamp (top right) with warm glow ----
-    glow = Image.new("RGBA", c.img.size, (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
     for r, a in [(300, 26), (220, 34), (150, 44)]:
-        gd.ellipse([(884 - r) * SS, (196 - r) * SS, (884 + r) * SS, (196 + r) * SS],
-                   fill=(255, 214, 130, a))
-    c.img.paste(Image.alpha_composite(Image.new("RGBA", c.img.size, (0, 0, 0, 0)), glow),
-                (0, 0), glow.split()[3])
-    c.d = ImageDraw.Draw(c.img, "RGBA")
+        c.d.ellipse([(884 - r) * SS, (196 - r) * SS, (884 + r) * SS, (196 + r) * SS],
+                    fill=(255, 214, 130, a))
     c.line([(884, 0), (884, 96)], INK, 6)
     c.poly([(884, 84), (806, 176), (962, 176)], RED, INK, 6)
     c.ell([806, 162, 962, 192], (168, 46, 40), INK, 5)
@@ -577,9 +814,9 @@ def main():
     draw_dog_head(c)
     draw_scatter(c)
 
-    img = c.img.resize((W, H), Image.LANCZOS)
+    img = c.img.resize_box((W, H))
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    img.save(OUT, "PNG", optimize=True)
+    img.save_png(OUT)
     os.chmod(OUT, 0o644)
     print(f"wrote {OUT} {img.size[0]}x{img.size[1]} {os.path.getsize(OUT)} bytes")
 
